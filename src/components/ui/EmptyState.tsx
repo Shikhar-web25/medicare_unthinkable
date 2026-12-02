@@ -9,14 +9,30 @@ interface EmptyStateProps {
 
 export function EmptyState({ icon, title, description, action }: EmptyStateProps) {
   return (
-    <div className="flex flex-col items-center justify-center py-16 px-8 text-center">
+    <div
+      className="flex flex-col items-center justify-center py-14 px-6 text-center rounded-[20px] border"
+      style={{
+        background: 'var(--glass-bg)',
+        borderColor: 'var(--glass-border)',
+        backdropFilter: 'blur(16px)',
+      }}
+    >
       {icon && (
-        <div className="w-16 h-16 bg-slate-100 rounded-2xl flex items-center justify-center text-slate-400 mb-4">
+        <div
+          className="w-14 h-14 rounded-[16px] flex items-center justify-center mb-4"
+          style={{ background: 'var(--bg-subtle)', color: 'var(--primary)' }}
+        >
           {icon}
         </div>
       )}
-      <h3 className="text-base font-semibold text-slate-700 mb-1">{title}</h3>
-      {description && <p className="text-sm text-slate-400 max-w-xs">{description}</p>}
+      <h3 className="text-base font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>
+        {title}
+      </h3>
+      {description && (
+        <p className="text-sm max-w-xs" style={{ color: 'var(--text-muted)' }}>
+          {description}
+        </p>
+      )}
       {action && <div className="mt-4">{action}</div>}
     </div>
   );

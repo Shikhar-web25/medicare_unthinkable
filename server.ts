@@ -1,8 +1,9 @@
 import express from 'express';
 import path from 'path';
 import cors from 'cors';
+import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
-import { db } from './src/db/index.js';
+import { db, closePool, logDbError } from './src/db/index.js';
 import * as schema from './src/db/schema.js';
 import { eq, and, or, sql, gte, lte } from 'drizzle-orm';
 import bcrypt from 'bcryptjs';
@@ -25,16 +26,27 @@ import {
   updateAppointmentCalendarEvents,
   deleteAppointmentCalendarEvents,
 } from './src/lib/googleCalendar.js';
+import { registerMedicalRecordRoutes } from './src/routes/medicalRecords.js';
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(cors());
-  app.use(express.json());
+  const corsOrigins = process.env.CORS_ORIGIN
+    ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
+    : true;
+  app.use(cors({ origin: corsOrigins, credentials: true }));
+  app.use(express.json({ limit: '1mb' }));
 
   // --- Auth Middleware ---
-  const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_do_not_use_in_prod';
+  const configuredJwtSecret = process.env.JWT_SECRET;
+  if (!configuredJwtSecret && process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: JWT_SECRET environment variable must be set in production.');
+  }
+  if (!configuredJwtSecret) {
+    console.warn('[Security] JWT_SECRET is not set; using an ephemeral secret for this session.');
+  }
+  const JWT_SECRET = configuredJwtSecret || crypto.randomBytes(32).toString('hex');
   
   const authenticateToken = (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const authHeader = req.headers['authorization'];
@@ -64,46 +76,68 @@ async function startServer() {
   // Auth Routes
   app.post("/api/auth/register", async (req, res) => {
     try {
-      const { role, name, email, password } = req.body;
-      if (!['patient', 'doctor', 'admin'].includes(role)) {
-        return res.status(400).json({ error: 'Invalid role' });
+      const { role, name, email, password } = req.body ?? {};
+      if (role === 'admin') {
+        return res.status(403).json({ error: 'Administrator accounts cannot be created via public registration' });
+      }
+      if (!['patient', 'doctor'].includes(role)) {
+        return res.status(400).json({ error: 'Invalid role. Allowed roles: patient, doctor' });
+      }
+      if (typeof name !== 'string' || name.trim().length < 2) {
+        return res.status(400).json({ error: 'Name must be at least 2 characters' });
+      }
+      if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+        return res.status(400).json({ error: 'Valid email address is required' });
+      }
+      if (typeof password !== 'string' || password.length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters' });
       }
 
-      const existing = await db.select().from(schema.users).where(eq(schema.users.email, email));
+      const normalizedEmail = email.trim().toLowerCase();
+      const normalizedName = name.trim();
+
+      const existing = await db.select().from(schema.users).where(eq(schema.users.email, normalizedEmail));
       if (existing.length > 0) {
         return res.status(400).json({ error: 'Email already in use' });
       }
 
       const passwordHash = await bcrypt.hash(password, 10);
-      const [user] = await db.insert(schema.users).values({
-        role,
-        name,
-        email,
-        passwordHash
-      }).returning();
+      const user = await db.transaction(async (tx) => {
+        const [created] = await tx.insert(schema.users).values({
+          role,
+          name: normalizedName,
+          email: normalizedEmail,
+          passwordHash
+        }).returning();
 
-      if (role === 'doctor') {
-        await db.insert(schema.doctorProfiles).values({
-          userId: user.id,
-          specialisation: 'General', // Default, can be updated later
-          workingHoursStart: '09:00',
-          workingHoursEnd: '17:00',
-          slotDurationMinutes: 30
-        });
-      }
+        if (role === 'doctor') {
+          await tx.insert(schema.doctorProfiles).values({
+            userId: created.id,
+            specialisation: 'General', // Default, can be updated later
+            workingHoursStart: '09:00',
+            workingHoursEnd: '17:00',
+            slotDurationMinutes: 30
+          });
+        }
+        return created;
+      });
 
       const token = jwt.sign({ id: user.id, role: user.role, email: user.email }, JWT_SECRET, { expiresIn: '24h' });
       res.json({ user: { id: user.id, role: user.role, name: user.name, email: user.email }, token });
     } catch (e: any) {
-      console.error('Registration error:', e);
+      logDbError('Registration error', e);
       res.status(500).json({ error: 'Internal server error' });
     }
   });
 
   app.post("/api/auth/login", async (req, res) => {
     try {
-      const { email, password } = req.body;
-      const users = await db.select().from(schema.users).where(eq(schema.users.email, email));
+      const { email, password } = req.body ?? {};
+      if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
+        return res.status(400).json({ error: 'Email and password are required' });
+      }
+      const normalizedEmail = email.trim().toLowerCase();
+      const users = await db.select().from(schema.users).where(eq(schema.users.email, normalizedEmail));
       if (users.length === 0) return res.status(401).json({ error: 'Invalid credentials' });
 
       const user = users[0];
@@ -113,7 +147,7 @@ async function startServer() {
       const token = jwt.sign({ id: user.id, role: user.role, email: user.email }, JWT_SECRET, { expiresIn: '24h' });
       res.json({ user: { id: user.id, role: user.role, name: user.name, email: user.email }, token });
     } catch (e: any) {
-      console.error('Login error:', e);
+      logDbError('Login error', e);
       res.status(500).json({ error: 'Internal server error' });
     }
   });
@@ -524,7 +558,11 @@ async function startServer() {
   // 1. Patient requests a slot (starts hold)
   app.post("/api/appointments/hold", authenticateToken, async (req, res) => {
     try {
-      const { doctorId, slotStart } = req.body;
+      const { doctorId: rawDoctorId, slotStart } = req.body ?? {};
+      const doctorId = Number(rawDoctorId);
+      if (!Number.isInteger(doctorId) || doctorId <= 0) {
+        return res.status(400).json({ error: 'Invalid doctorId' });
+      }
       const patientId = (req as any).user.id;
       const slotDate = new Date(slotStart);
 
@@ -545,7 +583,7 @@ async function startServer() {
         .where(and(eq(schema.doctorLeaveDays.doctorId, doctorId), eq(schema.doctorLeaveDays.date, dateStr)));
       if (leave) return res.status(400).json({ error: 'Doctor is on leave this day' });
 
-      await db.transaction(async (tx) => {
+      const hold = await db.transaction(async (tx) => {
         // Lock the doctor row to serialize hold creation for this doctor, avoiding T1/T2 race conditions checking/inserting.
         await tx.execute(sql`SELECT 1 FROM doctor_profiles WHERE id = ${doctorId} FOR UPDATE`);
 
@@ -574,17 +612,19 @@ async function startServer() {
         if (existingHold.length > 0) throw new Error('CONFLICT: Slot is currently held');
 
         const expiresAt = new Date(Date.now() + 5 * 60000); // 5 minutes
-        const [hold] = await tx.insert(schema.slotHolds).values({
+        const [createdHold] = await tx.insert(schema.slotHolds).values({
           doctorId,
           patientId,
           slotStart: slotDate,
           expiresAt
         }).returning();
 
-        res.json({ hold });
+        return createdHold;
       });
+
+      res.json({ hold });
     } catch (e: any) {
-      if (e.code === '23505' || e.message.includes('CONFLICT')) {
+      if (e.code === '23505' || e?.cause?.code === '23505' || e.message?.includes('CONFLICT')) {
         return res.status(409).json({ error: 'Slot conflict: already held or booked' });
       }
       res.status(400).json({ error: e.message });
@@ -594,10 +634,14 @@ async function startServer() {
   // 2. Patient confirms booking (submits pre-visit form)
   app.post("/api/appointments/book", authenticateToken, async (req, res) => {
     try {
-      const { holdId, rawSymptoms } = req.body;
+      const { holdId: rawHoldId, rawSymptoms } = req.body ?? {};
+      const holdId = Number(rawHoldId);
+      if (!Number.isInteger(holdId) || holdId <= 0) {
+        return res.status(400).json({ error: 'Invalid holdId' });
+      }
       const patientId = (req as any).user.id;
 
-      await db.transaction(async (tx) => {
+      const appointment = await db.transaction(async (tx) => {
         // First verify hold
         const holds = await tx.select().from(schema.slotHolds).where(eq(schema.slotHolds.id, holdId));
         if (holds.length === 0) throw new Error('NOT_FOUND: Hold not found or expired');
@@ -624,7 +668,7 @@ async function startServer() {
           ));
         if (existingBooking.length > 0) throw new Error('CONFLICT: Slot booked by another transaction');
 
-        const [appointment] = await tx.insert(schema.appointments).values({
+        const [createdAppointment] = await tx.insert(schema.appointments).values({
           patientId,
           doctorId: hold.doctorId,
           slotStart: hold.slotStart,
@@ -634,50 +678,51 @@ async function startServer() {
 
         // Ensure rawSymptoms string exists (even if empty) to avoid DB null constraint failure if required.
         await tx.insert(schema.symptomForms).values({
-          appointmentId: appointment.id,
+          appointmentId: createdAppointment.id,
           rawSymptoms: rawSymptoms || ''
         });
 
         await tx.delete(schema.slotHolds).where(eq(schema.slotHolds.id, hold.id));
-        
-        // Background AI pre-visit summary processing
-        if (rawSymptoms) {
-          generatePreVisitSummary(rawSymptoms).then(async (aiResult) => {
-            await db.update(schema.symptomForms)
-              .set({
-                urgency: aiResult.urgency,
-                chiefComplaint: aiResult.chiefComplaint,
-                suggestedQuestions: JSON.stringify(aiResult.questions),
-                aiStatus: 'COMPLETED',
-                aiGeneratedAt: new Date()
-              })
-              .where(eq(schema.symptomForms.appointmentId, appointment.id));
-          }).catch(async (e) => {
-            console.error("Pre-visit AI failed:", e);
-            await db.update(schema.symptomForms)
-              .set({ aiStatus: 'UNAVAILABLE' })
-              .where(eq(schema.symptomForms.appointmentId, appointment.id));
-          });
-        }
+        return createdAppointment;
+      });
 
-        res.json({ appointment });
+      res.json({ appointment });
 
-        // Trigger booking confirmation email asynchronously after response
-        notifyBookingCreated(appointment.id).catch(err => {
-          console.error('[Booking] Email notification error:', err);
+      // Background AI pre-visit summary processing (runs after commit)
+      if (rawSymptoms) {
+        generatePreVisitSummary(rawSymptoms).then(async (aiResult) => {
+          await db.update(schema.symptomForms)
+            .set({
+              urgency: aiResult.urgency,
+              chiefComplaint: aiResult.chiefComplaint,
+              suggestedQuestions: JSON.stringify(aiResult.questions),
+              aiStatus: 'COMPLETED',
+              aiGeneratedAt: new Date()
+            })
+            .where(eq(schema.symptomForms.appointmentId, appointment.id));
+        }).catch(async (e) => {
+          console.error("Pre-visit AI failed:", e);
+          await db.update(schema.symptomForms)
+            .set({ aiStatus: 'UNAVAILABLE' })
+            .where(eq(schema.symptomForms.appointmentId, appointment.id));
         });
+      }
 
-        // Trigger Google Calendar event creation asynchronously
-        syncAppointmentCalendarEvents(appointment.id).catch(err => {
-          console.error('[Booking] Calendar sync error:', err);
-        });
+      // Trigger booking confirmation email asynchronously after commit
+      notifyBookingCreated(appointment.id).catch(err => {
+        console.error('[Booking] Email notification error:', err);
+      });
+
+      // Trigger Google Calendar event creation asynchronously after commit
+      syncAppointmentCalendarEvents(appointment.id).catch(err => {
+        console.error('[Booking] Calendar sync error:', err);
       });
     } catch (e: any) {
-      if (e.code === '23505' || e.message.includes('CONFLICT')) {
+      if (e.code === '23505' || e?.cause?.code === '23505' || e.message?.includes('CONFLICT')) {
         return res.status(409).json({ error: 'Slot conflict: already held or booked' });
       }
-      if (e.message.includes('NOT_FOUND')) return res.status(404).json({ error: e.message.replace('NOT_FOUND: ', '') });
-      if (e.message.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
+      if (e.message?.includes('NOT_FOUND')) return res.status(404).json({ error: e.message.replace('NOT_FOUND: ', '') });
+      if (e.message?.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
       res.status(400).json({ error: e.message });
     }
   });
@@ -685,7 +730,8 @@ async function startServer() {
   // 3. Cancel appointment
   app.post("/api/appointments/:id/cancel", authenticateToken, async (req, res) => {
     try {
-      const appointmentId = parseInt(req.params.id);
+      const appointmentId = parseInt(req.params.id, 10);
+      if (isNaN(appointmentId)) return res.status(400).json({ error: 'Invalid appointment ID' });
       const userId = (req as any).user.id;
       const userRole = (req as any).user.role;
 
@@ -702,22 +748,22 @@ async function startServer() {
         await tx.update(schema.appointments)
           .set({ status: 'cancelled' })
           .where(eq(schema.appointments.id, appointmentId));
-        
-        res.json({ success: true });
+      });
 
-        // Trigger cancellation email asynchronously after response
-        notifyAppointmentCancelled(appointmentId).catch(err => {
-          console.error('[Cancellation] Email notification error:', err);
-        });
+      res.json({ success: true });
 
-        // Trigger Google Calendar event deletion asynchronously
-        deleteAppointmentCalendarEvents(appointmentId).catch(err => {
-          console.error('[Cancellation] Calendar deletion error:', err);
-        });
+      // Trigger cancellation email asynchronously after commit
+      notifyAppointmentCancelled(appointmentId).catch(err => {
+        console.error('[Cancellation] Email notification error:', err);
+      });
+
+      // Trigger Google Calendar event deletion asynchronously after commit
+      deleteAppointmentCalendarEvents(appointmentId).catch(err => {
+        console.error('[Cancellation] Calendar deletion error:', err);
       });
     } catch (e: any) {
-      if (e.message.includes('NOT_FOUND')) return res.status(404).json({ error: e.message.replace('NOT_FOUND: ', '') });
-      if (e.message.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
+      if (e.message?.includes('NOT_FOUND')) return res.status(404).json({ error: e.message.replace('NOT_FOUND: ', '') });
+      if (e.message?.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
       res.status(400).json({ error: e.message });
     }
   });
@@ -725,18 +771,20 @@ async function startServer() {
   // 4. Reschedule appointment
   app.post("/api/appointments/:id/reschedule", authenticateToken, async (req, res) => {
     try {
-      const appointmentId = parseInt(req.params.id);
-      const { newSlotStart } = req.body;
+      const appointmentId = parseInt(req.params.id, 10);
+      if (isNaN(appointmentId)) return res.status(400).json({ error: 'Invalid appointment ID' });
+      const { newSlotStart } = req.body ?? {};
       const userId = (req as any).user.id;
       
       const slotDate = new Date(newSlotStart);
       if (isNaN(slotDate.getTime())) return res.status(400).json({ error: 'Invalid newSlotStart date' });
       if (slotDate <= new Date()) return res.status(400).json({ error: 'Slot must be in the future' });
 
-      await db.transaction(async (tx) => {
+      const oldSlotStart = await db.transaction(async (tx) => {
         const [appointment] = await tx.select().from(schema.appointments).where(eq(schema.appointments.id, appointmentId));
         if (!appointment) throw new Error('NOT_FOUND: Appointment not found');
         if (appointment.patientId !== userId) throw new Error('FORBIDDEN: Access denied');
+        if (appointment.status !== 'scheduled') throw new Error('BAD_REQUEST: Only scheduled appointments can be rescheduled');
 
         const doctorId = appointment.doctorId;
 
@@ -775,32 +823,34 @@ async function startServer() {
           ));
         if (existingHold.length > 0) throw new Error('CONFLICT: Slot is currently held');
 
-        const oldSlotStart = appointment.slotStart;
+        const prevSlotStart = appointment.slotStart;
         const slotEnd = new Date(slotDate.getTime() + doctor.slotDurationMinutes * 60000);
 
         await tx.update(schema.appointments)
           .set({ slotStart: slotDate, slotEnd })
           .where(eq(schema.appointments.id, appointmentId));
-        
-        res.json({ success: true, slotStart: slotDate });
 
-        // Trigger reschedule email asynchronously after response
-        notifyAppointmentRescheduled(appointmentId, oldSlotStart).catch(err => {
-          console.error('[Reschedule] Email notification error:', err);
-        });
+        return prevSlotStart;
+      });
 
-        // Trigger Google Calendar event update asynchronously
-        updateAppointmentCalendarEvents(appointmentId).catch(err => {
-          console.error('[Reschedule] Calendar update error:', err);
-        });
+      res.json({ success: true, slotStart: slotDate });
+
+      // Trigger reschedule email asynchronously after commit
+      notifyAppointmentRescheduled(appointmentId, oldSlotStart).catch(err => {
+        console.error('[Reschedule] Email notification error:', err);
+      });
+
+      // Trigger Google Calendar event update asynchronously after commit
+      updateAppointmentCalendarEvents(appointmentId).catch(err => {
+        console.error('[Reschedule] Calendar update error:', err);
       });
     } catch (e: any) {
-      if (e.code === '23505' || e.message.includes('CONFLICT')) {
+      if (e.code === '23505' || e?.cause?.code === '23505' || e.message?.includes('CONFLICT')) {
         return res.status(409).json({ error: 'Slot conflict' });
       }
-      if (e.message.includes('NOT_FOUND')) return res.status(404).json({ error: e.message.replace('NOT_FOUND: ', '') });
-      if (e.message.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
-      if (e.message.includes('BAD_REQUEST')) return res.status(400).json({ error: e.message.replace('BAD_REQUEST: ', '') });
+      if (e.message?.includes('NOT_FOUND')) return res.status(404).json({ error: e.message.replace('NOT_FOUND: ', '') });
+      if (e.message?.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
+      if (e.message?.includes('BAD_REQUEST')) return res.status(400).json({ error: e.message.replace('BAD_REQUEST: ', '') });
       res.status(400).json({ error: e.message });
     }
   });
@@ -843,12 +893,16 @@ async function startServer() {
   // 5b. Complete appointment
   app.post("/api/appointments/:id/complete", authenticateToken, async (req, res) => {
     try {
-      const appointmentId = parseInt(req.params.id);
+      const appointmentId = parseInt(req.params.id, 10);
+      if (isNaN(appointmentId)) return res.status(400).json({ error: 'Invalid appointment ID' });
       const user = (req as any).user;
-      const { clinicalNotes, prescriptionRaw, followUpInstructions } = req.body;
+      const { clinicalNotes, prescriptionRaw, followUpInstructions } = req.body ?? {};
 
       if (user.role !== 'doctor') {
         return res.status(403).json({ error: 'Only doctors can complete appointments' });
+      }
+      if (typeof clinicalNotes !== 'string' || !clinicalNotes.trim()) {
+        return res.status(400).json({ error: 'Clinical notes are required' });
       }
 
       let patientId: number | null = null;
@@ -857,8 +911,11 @@ async function startServer() {
         const [doc] = await tx.select().from(schema.doctorProfiles).where(eq(schema.doctorProfiles.userId, user.id));
         const [appointment] = await tx.select().from(schema.appointments).where(eq(schema.appointments.id, appointmentId));
 
-        if (!appointment || appointment.doctorId !== doc.id) {
+        if (!doc || !appointment || appointment.doctorId !== doc.id) {
           throw new Error('FORBIDDEN: Access denied');
+        }
+        if (appointment.status !== 'scheduled') {
+          throw new Error('BAD_REQUEST: Only scheduled appointments can be completed');
         }
 
         patientId = appointment.patientId;
@@ -900,7 +957,8 @@ async function startServer() {
 
       res.json({ success: true });
     } catch (e: any) {
-      if (e.message.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
+      if (e.message?.includes('FORBIDDEN')) return res.status(403).json({ error: e.message.replace('FORBIDDEN: ', '') });
+      if (e.message?.includes('BAD_REQUEST')) return res.status(400).json({ error: e.message.replace('BAD_REQUEST: ', '') });
       res.status(500).json({ error: e.message });
     }
   });
@@ -1031,6 +1089,9 @@ async function startServer() {
     }
   });
 
+  // Patient Medical Records & AI Report Analyzer Routes
+  registerMedicalRecordRoutes(app, authenticateToken, JWT_SECRET);
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
@@ -1046,11 +1107,27 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
     // Start background notification cron jobs (5-min interval)
     startNotificationCronJobs();
   });
+
+  const shutdown = async (signal: string) => {
+    console.log(`\n[Server] Received ${signal}, shutting down gracefully...`);
+    server.close(async () => {
+      try {
+        await closePool();
+        console.log('[Server] Database pool closed.');
+      } catch (err) {
+        console.error('[Server] Error closing database pool:', err);
+      }
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 startServer().catch(console.error);

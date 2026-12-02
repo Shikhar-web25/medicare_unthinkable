@@ -4,7 +4,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 interface MiniCalendarProps {
   value: string;        // YYYY-MM-DD
   onChange: (date: string) => void;
-  minDate?: string;     // YYYY-MM-DD — days before this are disabled
+  minDate?: string;     // YYYY-MM-DD
 }
 
 const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
@@ -69,52 +69,56 @@ export function MiniCalendar({ value, onChange, minDate }: MiniCalendarProps) {
 
   return (
     <div className="select-none">
-      {/* Month nav */}
       <div className="flex items-center justify-between mb-3">
         <button
+          type="button"
           onClick={prevMonth}
-          className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-100 text-slate-400 hover:text-slate-700 transition-colors"
+          aria-label="Previous month"
+          className="w-7 h-7 flex items-center justify-center rounded-lg transition-colors cursor-pointer"
+          style={{ color: 'var(--text-muted)', background: 'var(--bg-subtle)' }}
         >
           <ChevronLeft className="w-3.5 h-3.5" />
         </button>
-        <span className="text-xs font-semibold text-slate-700">
+        <span className="text-xs font-bold" style={{ color: 'var(--text-primary)' }}>
           {MONTH_NAMES[viewMonth]} {viewYear}
         </span>
         <button
+          type="button"
           onClick={nextMonth}
-          className="w-6 h-6 flex items-center justify-center rounded hover:bg-slate-100 text-slate-400 hover:text-slate-700 transition-colors"
+          aria-label="Next month"
+          className="w-7 h-7 flex items-center justify-center rounded-lg transition-colors cursor-pointer"
+          style={{ color: 'var(--text-muted)', background: 'var(--bg-subtle)' }}
         >
           <ChevronRight className="w-3.5 h-3.5" />
         </button>
       </div>
 
-      {/* Weekday headers */}
       <div className="grid grid-cols-7 mb-1">
         {WEEKDAYS.map(w => (
-          <div key={w} className="text-center text-[9px] font-bold text-slate-400 py-0.5 uppercase">
+          <div key={w} className="text-center text-[10px] font-bold py-0.5 uppercase" style={{ color: 'var(--text-muted)' }}>
             {w}
           </div>
         ))}
       </div>
 
-      {/* Day grid */}
-      <div className="grid grid-cols-7">
+      <div className="grid grid-cols-7 gap-y-1">
         {cells.map((day, i) => (
-          <div key={i} className="flex items-center justify-center h-6">
+          <div key={i} className="flex items-center justify-center h-7">
             {day !== null && (
               <button
+                type="button"
                 onClick={() => !isDisabled(day) && onChange(toStr(day))}
                 disabled={isDisabled(day)}
-                className={[
-                  'w-6 h-6 rounded-full text-[11px] font-medium transition-colors leading-none',
+                className="w-7 h-7 rounded-full text-[11px] font-semibold transition-all leading-none cursor-pointer disabled:cursor-not-allowed"
+                style={
                   isSel(day)
-                    ? 'bg-blue-700 text-white font-semibold'
+                    ? { background: 'var(--primary)', color: '#FFFFFF' }
                     : isToday(day)
-                    ? 'border border-blue-600 text-blue-700 font-semibold'
+                    ? { border: '1px solid var(--primary)', color: 'var(--primary)' }
                     : isDisabled(day)
-                    ? 'text-slate-300 cursor-not-allowed'
-                    : 'text-slate-600 hover:bg-slate-100',
-                ].join(' ')}
+                    ? { color: 'var(--text-muted)', opacity: 0.35 }
+                    : { color: 'var(--text-secondary)' }
+                }
               >
                 {day}
               </button>

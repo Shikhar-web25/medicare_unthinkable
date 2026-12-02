@@ -1,27 +1,31 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CalendarDays,
+  CalendarOff,
+  CheckCircle2,
+  ClipboardList,
+  Clock,
+  Plus,
+  Search,
+  Users,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.js';
+import { useTheme } from '../context/ThemeContext.js';
 import { AppShell } from '../components/AppShell.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
 import { EmptyState } from '../components/ui/EmptyState.js';
-import {
-  Users,
-  UserCheck,
-  CalendarDays,
-  CalendarOff,
-  Plus,
-  X,
-  CheckCircle2,
-  AlertTriangle,
-  Clock,
-  ClipboardList,
-  Filter,
-} from 'lucide-react';
+import { StatCard } from '../components/ui/StatCard.js';
+import { GlassCard } from '../components/ui/GlassCard.js';
+import { GlassButton } from '../components/ui/GlassButton.js';
+import { GlassInput, GlassSelect } from '../components/ui/GlassInput.js';
+import { ThemeToggle } from '../components/ui/ThemeToggle.js';
 
 function getSlotStart(apt: any): string | undefined {
   return apt?.slot_start ?? apt?.slotStart;
 }
 
-/** Normalise Postgres timestamp strings ("2026-08-25 10:00:00", no T/Z) to UTC Date. */
 function normaliseDate(v: any): Date | null {
   if (!v) return null;
   if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
@@ -44,14 +48,14 @@ function fmtTime(v: any): string {
 }
 
 export default function AdminDashboard() {
-  const { token } = useAuth();
-  const [activeTab, setActiveTab] = useState<'doctors' | 'leaves' | 'appointments'>('doctors');
+  const { user, token } = useAuth();
+  const { theme } = useTheme();
+  const [activeTab, setActiveTab] = useState<'doctors' | 'leaves' | 'appointments' | 'profile'>('doctors');
 
   const [doctors, setDoctors] = useState<any[]>([]);
   const [leaves, setLeaves] = useState<any[]>([]);
   const [appointments, setAppointments] = useState<any[]>([]);
 
-  // Doctor form state
   const [showDocForm, setShowDocForm] = useState(false);
   const [docForm, setDocForm] = useState({
     name: '',
@@ -62,30 +66,27 @@ export default function AdminDashboard() {
     workingHoursEnd: '17:00',
     slotDurationMinutes: 30,
   });
+  const [docSearch, setDocSearch] = useState('');
   const [error, setError] = useState('');
 
-  // Leave form state
   const [showLeaveForm, setShowLeaveForm] = useState(false);
   const [leaveForm, setLeaveForm] = useState({ doctorId: '', date: '', reason: '' });
   const [leaveConflict, setLeaveConflict] = useState<any>(null);
 
-  // Filters
   const [statusFilter, setStatusFilter] = useState('');
+  const [aptSearch, setAptSearch] = useState('');
 
   useEffect(() => {
-    if (activeTab === 'doctors') loadDoctors();
-    if (activeTab === 'leaves') {
-      loadLeaves();
-      loadDoctors();
-    }
-    if (activeTab === 'appointments') loadAppointments();
-  }, [activeTab]);
+    loadDoctors();
+    loadLeaves();
+    loadAppointments();
+  }, []);
 
   const loadDoctors = async () => {
     try {
       const res = await fetch('/api/admin/doctors', { headers: { Authorization: `Bearer ${token}` } });
       const data = await res.json();
-      setDoctors(data);
+      setDoctors(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }
@@ -95,7 +96,7 @@ export default function AdminDashboard() {
     try {
       const res = await fetch('/api/admin/leaves', { headers: { Authorization: `Bearer ${token}` } });
       const data = await res.json();
-      setLeaves(data);
+      setLeaves(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }
@@ -105,7 +106,7 @@ export default function AdminDashboard() {
     try {
       const res = await fetch('/api/admin/appointments', { headers: { Authorization: `Bearer ${token}` } });
       const data = await res.json();
-      setAppointments(data);
+      setAppointments(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }
@@ -151,14 +152,14 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleCreateLeave = async (e: React.FormEvent, confirm: boolean = false) => {
+  const handleCreateLeave = async (e: React.FormEvent, confirm = false) => {
     e.preventDefault();
     setError('');
     try {
       const res = await fetch('/api/admin/leaves', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ ...leaveForm, confirm }),
+        body: JSON.stringify({ ...leaveForm, doctorId: Number(leaveForm.doctorId), confirm }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -172,407 +173,469 @@ export default function AdminDashboard() {
       setLeaveConflict(null);
       setLeaveForm({ doctorId: '', date: '', reason: '' });
       loadLeaves();
+      loadAppointments();
     } catch (err: any) {
       setError(err.message);
     }
   };
 
-  const filteredAppointments = appointments.filter(a => {
-    if (statusFilter && a.status !== statusFilter) return false;
-    return true;
-  });
+  const filteredDoctors = useMemo(() => {
+    const q = docSearch.trim().toLowerCase();
+    if (!q) return doctors;
+    return doctors.filter(
+      d =>
+        d.name?.toLowerCase().includes(q) ||
+        d.email?.toLowerCase().includes(q) ||
+        d.profile?.specialisation?.toLowerCase().includes(q)
+    );
+  }, [doctors, docSearch]);
+
+  const filteredAppointments = useMemo(() => {
+    const q = aptSearch.trim().toLowerCase();
+    return appointments.filter(a => {
+      if (statusFilter && a.status !== statusFilter) return false;
+      if (q) {
+        return (
+          a.patientName?.toLowerCase().includes(q) ||
+          a.doctorName?.toLowerCase().includes(q) ||
+          a.doctorSpecialisation?.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [appointments, statusFilter, aptSearch]);
 
   const activeDoctors = doctors.filter(d => d.profile?.isActive).length;
   const scheduledApts = appointments.filter(a => a.status === 'scheduled').length;
   const completedApts = appointments.filter(a => a.status === 'completed').length;
+  const cancelledApts = appointments.filter(a => a.status === 'cancelled').length;
+  const totalApts = Math.max(appointments.length, 1);
 
-  const inputCls =
-    'w-full border border-slate-200 rounded-lg px-3 py-2 text-sm text-slate-800 bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-100 transition-all placeholder:text-slate-400';
-  const labelCls = 'block text-xs font-semibold text-slate-600 mb-1';
+  const uniquePatientCount = useMemo(() => {
+    return new Set(appointments.map(a => a.patientName).filter(Boolean)).size;
+  }, [appointments]);
+
+  const titleMap: Record<string, string> = {
+    doctors: 'Doctor Directory & Management',
+    leaves: 'Physician Leave Management',
+    appointments: 'System Appointments & Analytics',
+    profile: 'Admin Settings',
+  };
 
   return (
     <AppShell
       activeTab={activeTab}
       onTabChange={t => setActiveTab(t as any)}
+      pageTitle={titleMap[activeTab]}
       rightPanel={
         <div className="space-y-5">
           <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-3">Admin Overview</p>
-            <div className="border border-slate-100 rounded-lg overflow-hidden divide-y divide-slate-50">
-              <div className="flex items-center justify-between px-3 py-2 bg-white">
-                <span className="text-xs text-slate-500">Total Doctors</span>
-                <span className="text-sm font-bold text-slate-800">{doctors.length}</span>
-              </div>
-              <div className="flex items-center justify-between px-3 py-2 bg-white">
-                <span className="text-xs text-slate-500">Active Doctors</span>
-                <span className="text-sm font-bold text-emerald-600">{activeDoctors}</span>
-              </div>
-              <div className="flex items-center justify-between px-3 py-2 bg-white">
-                <span className="text-xs text-slate-500">Leave Days</span>
-                <span className="text-sm font-bold text-amber-600">{leaves.length}</span>
-              </div>
-              <div className="flex items-center justify-between px-3 py-2 bg-white">
-                <span className="text-xs text-slate-500">Appointments</span>
-                <span className="text-sm font-bold text-blue-600">{appointments.length}</span>
-              </div>
-            </div>
+            <p className="text-[10px] font-bold uppercase tracking-wider mb-3" style={{ color: 'var(--text-muted)' }}>
+              System Overview
+            </p>
+            <GlassCard variant="solid" padding="sm" className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+              {[
+                { label: 'Total Doctors', val: doctors.length, color: 'var(--text-primary)' },
+                { label: 'Active Doctors', val: activeDoctors, color: 'var(--status-success)' },
+                { label: 'Leave Records', val: leaves.length, color: 'var(--status-warning)' },
+                { label: 'Total Appointments', val: appointments.length, color: 'var(--primary)' },
+              ].map(row => (
+                <div key={row.label} className="flex items-center justify-between py-2 first:pt-0 last:pb-0">
+                  <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>{row.label}</span>
+                  <span className="text-sm font-bold" style={{ color: row.color }}>{row.val}</span>
+                </div>
+              ))}
+            </GlassCard>
           </div>
 
           <div>
-            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2">Appointment Stats</p>
-            <div className="grid grid-cols-2 gap-2">
-              <div className="bg-blue-50 border border-blue-100 rounded-lg p-2.5 text-center">
-                <div className="text-base font-bold text-blue-700">{scheduledApts}</div>
-                <div className="text-[10px] text-blue-600 uppercase font-semibold">Scheduled</div>
-              </div>
-              <div className="bg-emerald-50 border border-emerald-100 rounded-lg p-2.5 text-center">
-                <div className="text-base font-bold text-emerald-700">{completedApts}</div>
-                <div className="text-[10px] text-emerald-600 uppercase font-semibold">Completed</div>
-              </div>
-            </div>
+            <p className="text-[10px] font-bold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
+              Status Distribution
+            </p>
+            <GlassCard variant="solid" padding="sm" className="space-y-3">
+              {[
+                { label: 'Scheduled', count: scheduledApts, color: 'var(--status-info)' },
+                { label: 'Completed', count: completedApts, color: 'var(--status-success)' },
+                { label: 'Cancelled', count: cancelledApts, color: 'var(--status-error)' },
+              ].map(item => (
+                <div key={item.label} className="space-y-1">
+                  <div className="flex justify-between text-xs font-semibold">
+                    <span style={{ color: 'var(--text-secondary)' }}>{item.label}</span>
+                    <span style={{ color: item.color }}>{item.count}</span>
+                  </div>
+                  <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--bg-subtle)' }}>
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.round((item.count / totalApts) * 100)}%`,
+                        background: item.color,
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </GlassCard>
           </div>
         </div>
       }
     >
-      <div className="max-w-4xl space-y-5">
+      <div className="max-w-5xl space-y-6">
+        {/* Top Enterprise KPI Row */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <StatCard label="Total Doctors" value={doctors.length} sublabel={`${activeDoctors} active`} icon={<Users className="w-5 h-5" />} accent="teal" />
+          <StatCard label="Patients Served" value={uniquePatientCount} icon={<Users className="w-5 h-5" />} accent="blue" />
+          <StatCard label="Appointments" value={appointments.length} sublabel={`${scheduledApts} scheduled`} icon={<CalendarDays className="w-5 h-5" />} accent="mint" />
+          <StatCard label="Leave Requests" value={leaves.length} icon={<CalendarOff className="w-5 h-5" />} accent="amber" />
+        </div>
+
         {/* ── DOCTORS TAB ─────────────────────────────────────────────────── */}
         {activeTab === 'doctors' && (
-          <>
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-lg font-semibold text-slate-800">Doctor Directory</h1>
-                <p className="text-xs text-slate-400 mt-0.5">Manage physician profiles and practice hours</p>
+          <div className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="sm:w-72">
+                <GlassInput
+                  placeholder="Search doctors or specialties…"
+                  value={docSearch}
+                  onChange={e => setDocSearch(e.target.value)}
+                  icon={<Search className="w-4 h-4" />}
+                />
               </div>
-              <button
-                id="add-doctor-btn"
-                onClick={() => setShowDocForm(!showDocForm)}
-                className="flex items-center gap-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold px-3 py-2 rounded-lg transition-colors shadow-sm"
-              >
-                {showDocForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              <GlassButton id="add-doctor-btn" onClick={() => setShowDocForm(!showDocForm)}>
+                {showDocForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
                 {showDocForm ? 'Cancel' : 'Add Doctor'}
-              </button>
+              </GlassButton>
             </div>
 
             {showDocForm && (
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-                <h2 className="text-sm font-semibold text-slate-800 mb-4">Register New Doctor</h2>
+              <GlassCard variant="elevated" padding="lg">
+                <h2 className="text-base font-bold mb-4" style={{ color: 'var(--text-primary)' }}>
+                  Register New Doctor
+                </h2>
                 {error && (
-                  <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs px-3 py-2 rounded-lg mb-4">
+                  <div
+                    className="text-xs px-3.5 py-2.5 rounded-[12px] border mb-4"
+                    style={{
+                      background: 'var(--status-error-bg)',
+                      borderColor: 'var(--status-error-border)',
+                      color: 'var(--status-error)',
+                    }}
+                  >
                     {error}
                   </div>
                 )}
-                <form id="create-doctor-form" onSubmit={handleCreateDoctor} className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <label className={labelCls}>Name</label>
-                    <input required className={inputCls} value={docForm.name} onChange={e => setDocForm({ ...docForm, name: e.target.value })} placeholder="Dr. Jane Smith" />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Email</label>
-                    <input required type="email" className={inputCls} value={docForm.email} onChange={e => setDocForm({ ...docForm, email: e.target.value })} placeholder="doctor@mediflow.com" />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Temporary Password</label>
-                    <input required type="password" className={inputCls} value={docForm.password} onChange={e => setDocForm({ ...docForm, password: e.target.value })} placeholder="••••••••" />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Specialisation</label>
-                    <input required className={inputCls} value={docForm.specialisation} onChange={e => setDocForm({ ...docForm, specialisation: e.target.value })} placeholder="Cardiology, Dermatology..." />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Working Hours Start</label>
-                    <input required type="time" className={inputCls} value={docForm.workingHoursStart} onChange={e => setDocForm({ ...docForm, workingHoursStart: e.target.value })} />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Working Hours End</label>
-                    <input required type="time" className={inputCls} value={docForm.workingHoursEnd} onChange={e => setDocForm({ ...docForm, workingHoursEnd: e.target.value })} />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Slot Duration (minutes)</label>
-                    <input required type="number" className={inputCls} value={docForm.slotDurationMinutes} onChange={e => setDocForm({ ...docForm, slotDurationMinutes: parseInt(e.target.value) || 30 })} />
-                  </div>
+                <form id="create-doctor-form" onSubmit={handleCreateDoctor} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <GlassInput
+                    required
+                    label="Full Name"
+                    value={docForm.name}
+                    onChange={e => setDocForm({ ...docForm, name: e.target.value })}
+                    placeholder="Dr. Jane Smith"
+                  />
+                  <GlassInput
+                    required
+                    type="email"
+                    label="Email"
+                    value={docForm.email}
+                    onChange={e => setDocForm({ ...docForm, email: e.target.value })}
+                    placeholder="doctor@mediflow.com"
+                  />
+                  <GlassInput
+                    required
+                    type="password"
+                    label="Temporary Password"
+                    value={docForm.password}
+                    onChange={e => setDocForm({ ...docForm, password: e.target.value })}
+                    placeholder="••••••••"
+                  />
+                  <GlassInput
+                    required
+                    label="Specialisation"
+                    value={docForm.specialisation}
+                    onChange={e => setDocForm({ ...docForm, specialisation: e.target.value })}
+                    placeholder="Cardiology, Dermatology..."
+                  />
+                  <GlassInput
+                    required
+                    type="time"
+                    label="Working Hours Start"
+                    value={docForm.workingHoursStart}
+                    onChange={e => setDocForm({ ...docForm, workingHoursStart: e.target.value })}
+                  />
+                  <GlassInput
+                    required
+                    type="time"
+                    label="Working Hours End"
+                    value={docForm.workingHoursEnd}
+                    onChange={e => setDocForm({ ...docForm, workingHoursEnd: e.target.value })}
+                  />
+                  <GlassInput
+                    required
+                    type="number"
+                    label="Slot Duration (minutes)"
+                    value={docForm.slotDurationMinutes}
+                    onChange={e => setDocForm({ ...docForm, slotDurationMinutes: parseInt(e.target.value, 10) || 30 })}
+                  />
                   <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowDocForm(false)}
-                      className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
-                    >
+                    <GlassButton type="button" variant="secondary" onClick={() => setShowDocForm(false)}>
                       Cancel
-                    </button>
-                    <button
-                      id="submit-doctor-btn"
-                      type="submit"
-                      className="bg-blue-700 hover:bg-blue-800 text-white font-semibold px-4 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-1.5"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Save Doctor
-                    </button>
+                    </GlassButton>
+                    <GlassButton id="submit-doctor-btn" type="submit">
+                      <CheckCircle2 className="w-4 h-4" /> Save Doctor
+                    </GlassButton>
                   </div>
                 </form>
-              </div>
+              </GlassCard>
             )}
 
-            {doctors.length === 0 ? (
+            {filteredDoctors.length === 0 ? (
               <EmptyState
-                icon={<Users className="w-7 h-7" />}
+                icon={<Users className="w-6 h-6" />}
                 title="No doctors found"
                 description="Register physician accounts using the Add Doctor button."
               />
             ) : (
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <GlassCard variant="solid" padding="none" className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-100 text-slate-500 font-semibold uppercase tracking-wider text-[10px]">
-                      <th className="px-4 py-3">Doctor</th>
-                      <th className="px-4 py-3">Specialisation</th>
-                      <th className="px-4 py-3">Hours & Slots</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3 text-right">Action</th>
+                    <tr className="border-b text-[10px] font-bold uppercase tracking-wider" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                      <th className="px-4 py-3.5">Doctor</th>
+                      <th className="px-4 py-3.5">Specialisation</th>
+                      <th className="px-4 py-3.5">Hours & Slots</th>
+                      <th className="px-4 py-3.5">Status</th>
+                      <th className="px-4 py-3.5 text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {doctors.map(doc => (
-                      <tr key={doc.id} className="hover:bg-slate-50/75 transition-colors">
-                        <td className="px-4 py-3 font-medium text-slate-800">
+                  <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                    {filteredDoctors.map(doc => (
+                      <tr key={doc.id} style={{ borderColor: 'var(--border-subtle)' }}>
+                        <td className="px-4 py-3">
                           <div className="flex items-center gap-2.5">
-                            <div className="w-7 h-7 rounded-lg bg-blue-50 text-blue-700 font-bold flex items-center justify-center text-xs shrink-0">
+                            <div
+                              className="w-8 h-8 rounded-[10px] font-bold flex items-center justify-center text-xs text-white shrink-0"
+                              style={{ background: 'var(--primary)' }}
+                            >
                               {doc.name?.charAt(0) ?? 'D'}
                             </div>
                             <div>
-                              <div className="text-xs font-semibold text-slate-800">{doc.name}</div>
-                              <div className="text-[11px] text-slate-400">{doc.email}</div>
+                              <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>{doc.name}</div>
+                              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{doc.email}</div>
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-slate-600 font-medium">
+                        <td className="px-4 py-3 font-medium" style={{ color: 'var(--text-secondary)' }}>
                           {doc.profile?.specialisation ?? 'General'}
                         </td>
-                        <td className="px-4 py-3 text-slate-500">
-                          <div className="flex items-center gap-1">
-                            <Clock className="w-3 h-3 text-slate-400" />
-                            {doc.profile?.workingHoursStart} – {doc.profile?.workingHoursEnd}
-                            <span className="text-slate-300">|</span>
-                            {doc.profile?.slotDurationMinutes}m
+                        <td className="px-4 py-3" style={{ color: 'var(--text-secondary)' }}>
+                          <div className="flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
+                            {doc.profile?.workingHoursStart} – {doc.profile?.workingHoursEnd} · {doc.profile?.slotDurationMinutes}m
                           </div>
                         </td>
                         <td className="px-4 py-3">
                           <StatusBadge status={String(doc.profile?.isActive)} type="doctor" />
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <button
+                          <GlassButton
+                            size="sm"
+                            variant={doc.profile?.isActive ? 'destructive' : 'secondary'}
                             onClick={() => toggleDoctorActive(doc)}
-                            className={`text-xs font-semibold px-2.5 py-1 rounded transition-colors ${
-                              doc.profile?.isActive
-                                ? 'text-rose-600 hover:bg-rose-50'
-                                : 'text-emerald-600 hover:bg-emerald-50'
-                            }`}
                           >
                             {doc.profile?.isActive ? 'Deactivate' : 'Activate'}
-                          </button>
+                          </GlassButton>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </GlassCard>
             )}
-          </>
+          </div>
         )}
 
         {/* ── LEAVES TAB ─────────────────────────────────────────────────── */}
         {activeTab === 'leaves' && (
-          <>
+          <div className="space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <h1 className="text-lg font-semibold text-slate-800">Leave Management</h1>
-                <p className="text-xs text-slate-400 mt-0.5">Schedule and review physician leave days</p>
+                <h2 className="text-lg font-bold" style={{ color: 'var(--text-primary)' }}>Leave Management</h2>
+                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Schedule and review physician leave days</p>
               </div>
-              <button
-                id="add-leave-btn"
-                onClick={() => setShowLeaveForm(!showLeaveForm)}
-                className="flex items-center gap-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold px-3 py-2 rounded-lg transition-colors shadow-sm"
-              >
-                {showLeaveForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              <GlassButton id="add-leave-btn" onClick={() => setShowLeaveForm(!showLeaveForm)}>
+                {showLeaveForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
                 {showLeaveForm ? 'Cancel' : 'Record Leave'}
-              </button>
+              </GlassButton>
             </div>
 
             {showLeaveForm && (
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-                <h2 className="text-sm font-semibold text-slate-800 mb-4">Record Doctor Leave</h2>
+              <GlassCard variant="elevated" padding="lg">
+                <h3 className="text-base font-bold mb-4" style={{ color: 'var(--text-primary)' }}>Record Doctor Leave</h3>
                 {error && (
-                  <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs px-3 py-2 rounded-lg mb-4">
+                  <div
+                    className="text-xs px-3.5 py-2.5 rounded-[12px] border mb-4"
+                    style={{
+                      background: 'var(--status-error-bg)',
+                      borderColor: 'var(--status-error-border)',
+                      color: 'var(--status-error)',
+                    }}
+                  >
                     {error}
                   </div>
                 )}
 
                 {leaveConflict ? (
-                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-3">
+                  <div
+                    className="rounded-[14px] p-4 border space-y-3"
+                    style={{
+                      background: 'var(--status-warning-bg)',
+                      borderColor: 'var(--status-warning-border)',
+                    }}
+                  >
                     <div className="flex items-start gap-2.5">
-                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                      <div className="space-y-1">
-                        <h3 className="text-xs font-bold text-amber-800">{leaveConflict.error}</h3>
-                        <p className="text-xs text-amber-700 leading-relaxed">{leaveConflict.message}</p>
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--status-warning)' }} />
+                      <div>
+                        <h4 className="text-xs font-bold" style={{ color: 'var(--status-warning)' }}>{leaveConflict.error}</h4>
+                        <p className="text-xs mt-1" style={{ color: 'var(--text-primary)' }}>{leaveConflict.message}</p>
                       </div>
                     </div>
-                    <div className="flex gap-2 justify-end mt-3">
-                      <button
-                        type="button"
-                        onClick={() => setLeaveConflict(null)}
-                        className="px-3 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded transition-colors"
-                      >
+                    <div className="flex gap-2 justify-end">
+                      <GlassButton type="button" size="sm" variant="secondary" onClick={() => setLeaveConflict(null)}>
                         Cancel
-                      </button>
-                      <button
-                        id="confirm-leave-btn"
-                        onClick={e => handleCreateLeave(e, true)}
-                        className="bg-amber-600 hover:bg-amber-700 text-white font-semibold px-3 py-1 rounded text-xs transition-colors"
-                      >
+                      </GlassButton>
+                      <GlassButton id="confirm-leave-btn" size="sm" onClick={e => handleCreateLeave(e, true)}>
                         Confirm & Cancel Conflicts
-                      </button>
+                      </GlassButton>
                     </div>
                   </div>
                 ) : (
-                  <form id="create-leave-form" onSubmit={handleCreateLeave} className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className={labelCls}>Doctor</label>
-                      <select
-                        required
-                        className={inputCls}
-                        value={leaveForm.doctorId}
-                        onChange={e => setLeaveForm({ ...leaveForm, doctorId: e.target.value })}
-                      >
-                        <option value="">Select doctor...</option>
-                        {doctors.map(d => (
-                          <option key={d.profile?.id} value={d.profile?.id}>
-                            {d.name} ({d.profile?.specialisation})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className={labelCls}>Leave Date</label>
-                      <input
-                        required
-                        type="date"
-                        className={inputCls}
-                        value={leaveForm.date}
-                        onChange={e => setLeaveForm({ ...leaveForm, date: e.target.value })}
-                      />
-                    </div>
+                  <form id="create-leave-form" onSubmit={handleCreateLeave} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <GlassSelect
+                      required
+                      label="Doctor"
+                      value={leaveForm.doctorId}
+                      onChange={e => setLeaveForm({ ...leaveForm, doctorId: e.target.value })}
+                    >
+                      <option value="">Select doctor...</option>
+                      {doctors.map(d => (
+                        <option key={d.profile?.id} value={d.profile?.id}>
+                          {d.name} ({d.profile?.specialisation})
+                        </option>
+                      ))}
+                    </GlassSelect>
+                    <GlassInput
+                      required
+                      type="date"
+                      label="Leave Date"
+                      value={leaveForm.date}
+                      onChange={e => setLeaveForm({ ...leaveForm, date: e.target.value })}
+                    />
                     <div className="sm:col-span-2">
-                      <label className={labelCls}>Reason / Notes (Optional)</label>
-                      <input
-                        className={inputCls}
+                      <GlassInput
+                        label="Reason / Notes (Optional)"
                         value={leaveForm.reason}
                         onChange={e => setLeaveForm({ ...leaveForm, reason: e.target.value })}
                         placeholder="E.g. Medical conference, Annual leave..."
                       />
                     </div>
                     <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowLeaveForm(false)}
-                        className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
-                      >
+                      <GlassButton type="button" variant="secondary" onClick={() => setShowLeaveForm(false)}>
                         Cancel
-                      </button>
-                      <button
-                        id="submit-leave-btn"
-                        type="submit"
-                        className="bg-blue-700 hover:bg-blue-800 text-white font-semibold px-4 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-1.5"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Check & Submit
-                      </button>
+                      </GlassButton>
+                      <GlassButton id="submit-leave-btn" type="submit">
+                        <CheckCircle2 className="w-4 h-4" /> Check & Submit
+                      </GlassButton>
                     </div>
                   </form>
                 )}
-              </div>
+              </GlassCard>
             )}
 
             {leaves.length === 0 ? (
-              <EmptyState
-                icon={<CalendarOff className="w-7 h-7" />}
-                title="No leave days on record"
-                description="Recorded doctor leave days will appear here."
-              />
+              <EmptyState icon={<CalendarOff className="w-6 h-6" />} title="No leave days on record" />
             ) : (
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <GlassCard variant="solid" padding="none" className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-100 text-slate-500 font-semibold uppercase tracking-wider text-[10px]">
-                      <th className="px-4 py-3">Date</th>
-                      <th className="px-4 py-3">Doctor</th>
-                      <th className="px-4 py-3">Reason</th>
+                    <tr className="border-b text-[10px] font-bold uppercase tracking-wider" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                      <th className="px-4 py-3.5">Date</th>
+                      <th className="px-4 py-3.5">Doctor</th>
+                      <th className="px-4 py-3.5">Reason</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                     {leaves.map(l => (
-                      <tr key={l.id} className="hover:bg-slate-50/75 transition-colors">
-                        <td className="px-4 py-3 font-semibold text-slate-800">{fmtDate(l.date)}</td>
-                        <td className="px-4 py-3 text-slate-700 font-medium">{l.doctorName}</td>
-                        <td className="px-4 py-3 text-slate-500">{l.reason || <span className="italic text-slate-400">—</span>}</td>
+                      <tr key={l.id} style={{ borderColor: 'var(--border-subtle)' }}>
+                        <td className="px-4 py-3 font-semibold" style={{ color: 'var(--text-primary)' }}>{fmtDate(l.date)}</td>
+                        <td className="px-4 py-3 font-medium" style={{ color: 'var(--text-secondary)' }}>{l.doctorName}</td>
+                        <td className="px-4 py-3" style={{ color: 'var(--text-muted)' }}>{l.reason || '—'}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </GlassCard>
             )}
-          </>
+          </div>
         )}
 
         {/* ── APPOINTMENTS TAB ──────────────────────────────────────────── */}
         {activeTab === 'appointments' && (
-          <>
+          <div className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h1 className="text-lg font-semibold text-slate-800">All Appointments</h1>
-                <p className="text-xs text-slate-400 mt-0.5">Comprehensive audit log of system bookings</p>
+              <div className="sm:w-72">
+                <GlassInput
+                  placeholder="Search patient, doctor, or specialty…"
+                  value={aptSearch}
+                  onChange={e => setAptSearch(e.target.value)}
+                  icon={<Search className="w-4 h-4" />}
+                />
               </div>
-              <div className="flex items-center gap-2">
-                <Filter className="w-3.5 h-3.5 text-slate-400" />
-                <select
-                  id="status-filter"
-                  className="bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-slate-700 focus:outline-none focus:border-blue-500"
-                  value={statusFilter}
-                  onChange={e => setStatusFilter(e.target.value)}
-                >
-                  <option value="">All Statuses</option>
-                  <option value="scheduled">Scheduled</option>
-                  <option value="completed">Completed</option>
-                  <option value="cancelled">Cancelled</option>
-                </select>
-              </div>
+              <select
+                id="status-filter"
+                value={statusFilter}
+                onChange={e => setStatusFilter(e.target.value)}
+                className="rounded-[12px] border px-3 py-2 text-xs font-semibold"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <option value="">All Statuses</option>
+                <option value="scheduled">Scheduled</option>
+                <option value="completed">Completed</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
             </div>
 
             {filteredAppointments.length === 0 ? (
               <EmptyState
-                icon={<ClipboardList className="w-7 h-7" />}
+                icon={<ClipboardList className="w-6 h-6" />}
                 title="No appointments found"
                 description={statusFilter ? `No ${statusFilter} appointments found.` : 'No appointments recorded.'}
               />
             ) : (
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <GlassCard variant="solid" padding="none" className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-100 text-slate-500 font-semibold uppercase tracking-wider text-[10px]">
-                      <th className="px-4 py-3">Date & Time</th>
-                      <th className="px-4 py-3">Patient</th>
-                      <th className="px-4 py-3">Doctor</th>
-                      <th className="px-4 py-3">Specialisation</th>
-                      <th className="px-4 py-3">Status</th>
+                    <tr className="border-b text-[10px] font-bold uppercase tracking-wider" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                      <th className="px-4 py-3.5">Date & Time</th>
+                      <th className="px-4 py-3.5">Patient</th>
+                      <th className="px-4 py-3.5">Doctor</th>
+                      <th className="px-4 py-3.5">Specialisation</th>
+                      <th className="px-4 py-3.5">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                     {filteredAppointments.map(a => {
                       const slotVal = getSlotStart(a);
                       return (
-                        <tr key={a.id} className="hover:bg-slate-50/75 transition-colors">
-                          <td className="px-4 py-3 text-slate-800 font-medium">
-                            <div>{fmtDate(slotVal)}</div>
-                            <div className="text-[11px] text-slate-400 font-normal">{fmtTime(slotVal)}</div>
+                        <tr key={a.id} style={{ borderColor: 'var(--border-subtle)' }}>
+                          <td className="px-4 py-3">
+                            <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>{fmtDate(slotVal)}</div>
+                            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{fmtTime(slotVal)}</div>
                           </td>
-                          <td className="px-4 py-3 font-semibold text-slate-800">{a.patientName}</td>
-                          <td className="px-4 py-3 text-slate-700">{a.doctorName}</td>
-                          <td className="px-4 py-3 text-slate-500">{a.doctorSpecialisation}</td>
+                          <td className="px-4 py-3 font-semibold" style={{ color: 'var(--text-primary)' }}>{a.patientName}</td>
+                          <td className="px-4 py-3" style={{ color: 'var(--text-secondary)' }}>{a.doctorName}</td>
+                          <td className="px-4 py-3" style={{ color: 'var(--text-muted)' }}>{a.doctorSpecialisation}</td>
                           <td className="px-4 py-3">
                             <StatusBadge status={a.status} />
                           </td>
@@ -581,9 +644,35 @@ export default function AdminDashboard() {
                     })}
                   </tbody>
                 </table>
-              </div>
+              </GlassCard>
             )}
-          </>
+          </div>
+        )}
+
+        {/* ── ADMIN PROFILE TAB ─────────────────────────────────────────── */}
+        {activeTab === 'profile' && (
+          <div className="space-y-4 max-w-2xl">
+            <GlassCard padding="lg" className="space-y-2">
+              <div className="text-lg font-bold" style={{ color: 'var(--text-primary)' }}>{user?.name}</div>
+              <div className="text-sm" style={{ color: 'var(--text-secondary)' }}>{user?.email}</div>
+              <span
+                className="inline-block text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)', color: 'var(--primary)' }}
+              >
+                Administrator
+              </span>
+            </GlassCard>
+
+            <GlassCard padding="lg" className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>Appearance Theme</div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  Currently using {theme === 'dark' ? 'Dark' : 'Light'} mode
+                </div>
+              </div>
+              <ThemeToggle />
+            </GlassCard>
+          </div>
         )}
       </div>
     </AppShell>

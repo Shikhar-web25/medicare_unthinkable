@@ -81,11 +81,17 @@ export async function sendEmail({
   }
 
   if (!transporter) {
-    console.log('[Email] SMTP not configured; notification queued');
+    const missing = [
+      !process.env.SMTP_HOST && 'SMTP_HOST',
+      !process.env.SMTP_USER && 'SMTP_USER',
+      !process.env.SMTP_PASSWORD && 'SMTP_PASSWORD',
+    ].filter(Boolean);
+    const reason = `SMTP not configured (missing: ${missing.join(', ') || 'transporter initialization failed'})`;
+    console.warn(`[Email] ${reason}; email not sent`);
 
     return {
       success: false,
-      error: 'SMTP not configured',
+      error: reason,
       isTransient: false,
     };
   }

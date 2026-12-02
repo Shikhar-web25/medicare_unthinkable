@@ -1,6 +1,6 @@
 import cron from 'node-cron';
 import { eq, and, sql, gte, lte, lt, or } from 'drizzle-orm';
-import { db } from '../db/index.js';
+import { db, logDbError } from '../db/index.js';
 import * as schema from '../db/schema.js';
 import { sendEmail } from '../lib/email.js';
 import {
@@ -103,7 +103,8 @@ export async function createAndSendNotification(params: CreateNotificationParams
       return;
     }
     // Failure here must NEVER throw to the caller / HTTP handler
-    console.error('[NotificationService] Failed to create notification log:', err?.message || err);
+    console.error('[NotificationService] Failed to create notification log');
+    logDbError('[NotificationService] createAndSendNotification DB error', err);
   }
 }
 
@@ -115,11 +116,21 @@ async function sendNotificationLog(
   html?: string
 ): Promise<void> {
   try {
-    // Mark as SENDING
-    await db
+    // Atomically claim PENDING notification to prevent concurrent duplicate sends
+    const claimed = await db
       .update(schema.notificationLogs)
       .set({ status: 'SENDING' })
-      .where(eq(schema.notificationLogs.id, logId));
+      .where(
+        and(
+          eq(schema.notificationLogs.id, logId),
+          eq(schema.notificationLogs.status, 'PENDING')
+        )
+      )
+      .returning({ id: schema.notificationLogs.id });
+
+    if (claimed.length === 0) {
+      return;
+    }
 
     const result = await sendEmail({ to, subject, text, html });
 
@@ -143,7 +154,7 @@ async function sendNotificationLog(
         .update(schema.notificationLogs)
         .set({
           status: isTransient ? 'PENDING' : 'FAILED',
-          retryCount: 1,
+          retryCount: isTransient ? 1 : 3,
           lastError: result.error || 'Send failed',
           errorMessage: result.error || 'Send failed',
           scheduledFor: nextAttempt,
@@ -152,16 +163,21 @@ async function sendNotificationLog(
     }
   } catch (err: any) {
     const errorMsg = err?.message || String(err);
-    await db
-      .update(schema.notificationLogs)
-      .set({
-        status: 'PENDING',
-        retryCount: 1,
-        lastError: errorMsg,
-        errorMessage: errorMsg,
-        scheduledFor: new Date(Date.now() + 60 * 1000),
-      })
-      .where(eq(schema.notificationLogs.id, logId));
+    logDbError(`[NotificationService] sendNotificationLog error for log ${logId}`, err);
+    try {
+      await db
+        .update(schema.notificationLogs)
+        .set({
+          status: 'PENDING',
+          retryCount: 1,
+          lastError: errorMsg,
+          errorMessage: errorMsg,
+          scheduledFor: new Date(Date.now() + 60 * 1000),
+        })
+        .where(eq(schema.notificationLogs.id, logId));
+    } catch (updateErr: any) {
+      logDbError(`[NotificationService] Failed to revert SENDING status for log ${logId}`, updateErr);
+    }
   }
 }
 
@@ -227,7 +243,7 @@ export async function notifyBookingCreated(appointmentId: number): Promise<void>
       html: doctorTmpl.html,
     });
   } catch (err: any) {
-    console.error(`[NotificationService] notifyBookingCreated error for apt ${appointmentId}:`, err?.message || err);
+    logDbError(`[NotificationService] notifyBookingCreated error for apt ${appointmentId}`, err);
   }
 }
 
@@ -288,7 +304,7 @@ export async function notifyAppointmentCancelled(appointmentId: number): Promise
       html: doctorTmpl.html,
     });
   } catch (err: any) {
-    console.error(`[NotificationService] notifyAppointmentCancelled error for apt ${appointmentId}:`, err?.message || err);
+    logDbError(`[NotificationService] notifyAppointmentCancelled error for apt ${appointmentId}`, err);
   }
 }
 
@@ -348,7 +364,7 @@ export async function notifyAppointmentRescheduled(appointmentId: number, oldSlo
       html: doctorTmpl.html,
     });
   } catch (err: any) {
-    console.error(`[NotificationService] notifyAppointmentRescheduled error for apt ${appointmentId}:`, err?.message || err);
+    logDbError(`[NotificationService] notifyAppointmentRescheduled error for apt ${appointmentId}`, err);
   }
 }
 
@@ -420,6 +436,12 @@ export async function createMedicationRemindersForAppointment(
     const now = new Date();
 
     for (const item of parsedList) {
+      const freqLower = (item.frequency || '').toLowerCase();
+      // Do not automatically schedule PRN / as-needed medications
+      if (freqLower.includes('as needed') || freqLower.includes('prn')) {
+        continue;
+      }
+
       const startDate = new Date(now);
       const endDate = new Date(now.getTime() + item.durationDays * 24 * 60 * 60 * 1000);
       const reminderTimeStr = item.reminderTimes.length > 0 ? item.reminderTimes.join(',') : '09:00';
@@ -442,7 +464,7 @@ export async function createMedicationRemindersForAppointment(
     console.log(`[MedicationReminders] Created ${createdCount} reminder(s) for appointment ${appointmentId}`);
     return createdCount;
   } catch (err: any) {
-    console.error(`[MedicationReminders] Error creating reminders for apt ${appointmentId}:`, err?.message || err);
+    logDbError(`[MedicationReminders] Error creating reminders for apt ${appointmentId}`, err);
     return 0;
   }
 }
@@ -459,7 +481,7 @@ export async function cancelMedicationRemindersForAppointment(appointmentId: num
         )
       );
   } catch (err: any) {
-    console.error(`[MedicationReminders] Error cancelling reminders for apt ${appointmentId}:`, err?.message || err);
+    logDbError(`[MedicationReminders] Error cancelling reminders for apt ${appointmentId}`, err);
   }
 }
 
@@ -471,7 +493,10 @@ export async function processMedicationReminders(): Promise<{ sent: number; skip
 
   try {
     const now = new Date();
-    const todayDateStr = now.toISOString().split('T')[0];
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const todayDateStr = `${yyyy}-${mm}-${dd}`;
     const currentHours = now.getHours();
     const currentMinutes = now.getMinutes();
     const currentTotalMin = currentHours * 60 + currentMinutes;
@@ -512,8 +537,15 @@ export async function processMedicationReminders(): Promise<{ sent: number; skip
         continue;
       }
 
+      if (!rem.startDate || !rem.endDate || !rem.frequency || !rem.reminderTime) {
+        continue;
+      }
+
       const startDate = new Date(rem.startDate);
       const endDate = new Date(rem.endDate);
+      if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) {
+        continue;
+      }
 
       // 2. Expiration check (now > endDate)
       if (now.getTime() > endDate.getTime()) {
@@ -543,10 +575,11 @@ export async function processMedicationReminders(): Promise<{ sent: number; skip
       for (const timeStr of times) {
         const [th, tm] = timeStr.split(':').map(Number);
         const targetTotalMin = th * 60 + tm;
-        
-        // Window check: matches within 15 minutes of scheduled time
-        const diffMinutes = Math.abs(currentTotalMin - targetTotalMin);
-        if (diffMinutes <= 15 || (targetTotalMin >= currentTotalMin - 15 && targetTotalMin <= currentTotalMin + 15)) {
+
+        // Window check: matches within 15 minutes of scheduled time (handles midnight wrap-around)
+        const rawDiff = Math.abs(currentTotalMin - targetTotalMin);
+        const diffMinutes = Math.min(rawDiff, 1440 - rawDiff);
+        if (diffMinutes <= 15) {
           const occurrenceKey = `med_reminder_${rem.id}_${todayDateStr}_${timeStr}`;
 
           // Check duplicate occurrence
@@ -592,7 +625,7 @@ export async function processMedicationReminders(): Promise<{ sent: number; skip
       }
     }
   } catch (err: any) {
-    console.error('[NotificationService] processMedicationReminders error:', err?.message || err);
+    logDbError('[NotificationService] processMedicationReminders error', err);
   }
 
   return { sent, skipped };
@@ -634,17 +667,15 @@ export async function processAppointmentReminders(): Promise<{ sent: number; ski
     const upcomingAppointments = result.rows as any[];
 
     for (const apt of upcomingAppointments) {
-      // 1. Patient reminder deduplication check
+      const slotIso = new Date(apt.slotStart).toISOString();
+      const patientIdemKey = `apt_reminder_${apt.appointmentId}_patient_${slotIso}`;
+      const doctorIdemKey = `apt_reminder_${apt.appointmentId}_doctor_${slotIso}`;
+
+      // 1. Patient reminder deduplication check (scoped to current slotStart so reschedules still notify)
       const existingPatientReminder = await db
         .select({ id: schema.notificationLogs.id })
         .from(schema.notificationLogs)
-        .where(
-          and(
-            eq(schema.notificationLogs.appointmentId, apt.appointmentId),
-            eq(schema.notificationLogs.type, 'APPOINTMENT_REMINDER'),
-            eq(schema.notificationLogs.recipientUserId, apt.patientId)
-          )
-        )
+        .where(eq(schema.notificationLogs.idempotencyKey, patientIdemKey))
         .limit(1);
 
       if (existingPatientReminder.length === 0) {
@@ -663,23 +694,18 @@ export async function processAppointmentReminders(): Promise<{ sent: number; ski
           subject: pTmpl.subject,
           text: pTmpl.text,
           html: pTmpl.html,
+          idempotencyKey: patientIdemKey,
         });
         sent++;
       } else {
         skipped++;
       }
 
-      // 2. Doctor reminder deduplication check
+      // 2. Doctor reminder deduplication check (scoped to current slotStart so reschedules still notify)
       const existingDoctorReminder = await db
         .select({ id: schema.notificationLogs.id })
         .from(schema.notificationLogs)
-        .where(
-          and(
-            eq(schema.notificationLogs.appointmentId, apt.appointmentId),
-            eq(schema.notificationLogs.type, 'APPOINTMENT_REMINDER'),
-            eq(schema.notificationLogs.recipientUserId, apt.doctorId)
-          )
-        )
+        .where(eq(schema.notificationLogs.idempotencyKey, doctorIdemKey))
         .limit(1);
 
       if (existingDoctorReminder.length === 0) {
@@ -697,6 +723,7 @@ export async function processAppointmentReminders(): Promise<{ sent: number; ski
           subject: dTmpl.subject,
           text: dTmpl.text,
           html: dTmpl.html,
+          idempotencyKey: doctorIdemKey,
         });
         sent++;
       } else {
@@ -704,7 +731,7 @@ export async function processAppointmentReminders(): Promise<{ sent: number; ski
       }
     }
   } catch (err: any) {
-    console.error('[NotificationService] processAppointmentReminders error:', err?.message || err);
+    logDbError('[NotificationService] processAppointmentReminders error', err);
   }
 
   return { sent, skipped };
@@ -738,14 +765,38 @@ export async function processPendingAndFailedNotifications(): Promise<{ retried:
       .limit(25);
 
     for (const log of pendingLogs) {
+      let claimedLog: typeof log | undefined;
       try {
+        // Atomically claim the notification so concurrent cron runs / handlers cannot double-send
+        const [claimed] = await db
+          .update(schema.notificationLogs)
+          .set({ status: 'SENDING' })
+          .where(
+            and(
+              eq(schema.notificationLogs.id, log.id),
+              or(
+                eq(schema.notificationLogs.status, 'PENDING'),
+                and(
+                  eq(schema.notificationLogs.status, 'FAILED'),
+                  lt(schema.notificationLogs.retryCount, 3)
+                )
+              )
+            )
+          )
+          .returning();
+
+        if (!claimed) {
+          continue;
+        }
+        claimedLog = claimed;
+
         let subject = 'MediFlow Notification';
         let text = 'You have a new update from MediFlow.';
         let html: string | undefined = undefined;
 
-        if (log.payload) {
+        if (claimed.payload) {
           try {
-            const parsed = JSON.parse(log.payload);
+            const parsed = JSON.parse(claimed.payload);
             subject = parsed.subject || subject;
             text = parsed.text || text;
             html = parsed.html || html;
@@ -754,14 +805,8 @@ export async function processPendingAndFailedNotifications(): Promise<{ retried:
           }
         }
 
-        // Set to SENDING during attempt
-        await db
-          .update(schema.notificationLogs)
-          .set({ status: 'SENDING' })
-          .where(eq(schema.notificationLogs.id, log.id));
-
         const result = await sendEmail({
-          to: log.recipientEmail,
+          to: claimed.recipientEmail,
           subject,
           text,
           html,
@@ -776,10 +821,10 @@ export async function processPendingAndFailedNotifications(): Promise<{ retried:
               lastError: null,
               errorMessage: null,
             })
-            .where(eq(schema.notificationLogs.id, log.id));
+            .where(eq(schema.notificationLogs.id, claimed.id));
           retried++;
         } else {
-          const nextRetry = log.retryCount + 1;
+          const nextRetry = claimed.retryCount + 1;
           const isTransient = result.isTransient !== false;
           const isFinalFailure = nextRetry >= 3 || !isTransient;
 
@@ -798,16 +843,36 @@ export async function processPendingAndFailedNotifications(): Promise<{ retried:
               errorMessage: result.error || 'Retry failed',
               scheduledFor: nextScheduled,
             })
-            .where(eq(schema.notificationLogs.id, log.id));
+            .where(eq(schema.notificationLogs.id, claimed.id));
 
           if (isFinalFailure) failed++;
         }
       } catch (innerErr: any) {
-        console.error(`[NotificationService] Error processing retry log ${log.id}:`, innerErr?.message || innerErr);
+        logDbError(`[NotificationService] Error processing retry log ${log.id}`, innerErr);
+        if (claimedLog) {
+          const nextRetry = claimedLog.retryCount + 1;
+          const isFinalFailure = nextRetry >= 3;
+          const backoffDelay = nextRetry === 1 ? 60 * 1000 : 5 * 60 * 1000;
+          try {
+            await db
+              .update(schema.notificationLogs)
+              .set({
+                status: isFinalFailure ? 'FAILED' : 'PENDING',
+                retryCount: nextRetry,
+                lastError: innerErr?.message || String(innerErr),
+                errorMessage: innerErr?.message || String(innerErr),
+                scheduledFor: isFinalFailure ? now : new Date(now.getTime() + backoffDelay),
+              })
+              .where(eq(schema.notificationLogs.id, claimedLog.id));
+          } catch (revertErr: any) {
+            logDbError(`[NotificationService] Failed to revert SENDING status for log ${claimedLog.id}`, revertErr);
+          }
+          if (isFinalFailure) failed++;
+        }
       }
     }
   } catch (err: any) {
-    console.error('[NotificationService] processPendingAndFailedNotifications error:', err?.message || err);
+    logDbError('[NotificationService] processPendingAndFailedNotifications error', err);
   }
 
   return { retried, failed };
